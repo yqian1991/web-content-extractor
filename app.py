@@ -68,6 +68,9 @@ def require_api_token(authorization: str | None = Header(default=None)) -> None:
 
 @app.middleware("http")
 async def limit_request_size(request: Request, call_next: Any):
+    # Check Content-Length without consuming the ASGI request stream. Reading and
+    # replaying request.stream() here can cause FastAPI to see an empty body and
+    # return 422 "Field required" for otherwise valid JSON requests.
     content_length = request.headers.get("content-length")
     if content_length:
         try:
@@ -76,30 +79,7 @@ async def limit_request_size(request: Request, call_next: Any):
         except ValueError:
             return _json_error(400, "Invalid Content-Length header.")
 
-    # Enforce the limit while streaming too; Content-Length is optional and
-    # cannot be trusted as the only request-size guard.
-    body = bytearray()
-    try:
-        async for chunk in request.stream():
-            body.extend(chunk)
-            if len(body) > MAX_REQUEST_BYTES:
-                return _json_error(413, "Request body is too large.")
-    except Exception:
-        return _json_error(400, "Unable to read request body.")
-
-    body_bytes = bytes(body)
-    body_sent = False
-
-    async def receive():
-        nonlocal body_sent
-        if not body_sent:
-            body_sent = True
-            return {"type": "http.request", "body": body_bytes, "more_body": False}
-        return {"type": "http.request", "body": b"", "more_body": False}
-
-    replayed_request = Request(request.scope, receive)
-    return await call_next(replayed_request)
-
+    return await call_next(request)
 
 def _json_error(code: int, message: str):
     from fastapi.responses import JSONResponse
