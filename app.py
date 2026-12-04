@@ -121,9 +121,10 @@ def _validate_public_http_url(raw_url: str) -> str:
         raise HTTPException(status_code=400, detail="The URL resolves to a non-public network destination.")
 
     # Drop fragments and normalize the hostname while preserving the requested path/query.
-    netloc = hostname
+    host_for_url = f"[{hostname}]" if ":" in hostname else hostname
+    netloc = host_for_url
     if port is not None:
-        netloc = f"{hostname}:{port}"
+        netloc = f"{host_for_url}:{port}"
     return parsed._replace(scheme=scheme, netloc=netloc, fragment="").geturl()
 
 
