@@ -5,6 +5,7 @@ import html as html_lib
 import ipaddress
 import os
 import socket
+import time
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
@@ -210,33 +211,50 @@ def fetch_html(start_url: str) -> tuple[str, str]:
         session.close()
 
 
-def extract_content(source_html: str) -> dict[str, str]:
+def extract_content(source_html: str) -> dict[str, Any]:
+    durations_ms: dict[str, float] = {}
+
+    def measure(name: str, operation: Any) -> Any:
+        started = time.perf_counter()
+        value = operation()
+        durations_ms[name] = round((time.perf_counter() - started) * 1000, 3)
+        return value
+
     try:
         soup = BeautifulSoup(source_html, "html.parser")
         title = soup.title.get_text(" ", strip=True) if soup.title else ""
         title = html_lib.unescape(title)
 
-        inscriptis_text = get_text(source_html) or ""
+        inscriptis_text = measure("inscriptis", lambda: get_text(source_html) or "")
 
-        converter = html2text.HTML2Text()
-        converter.body_width = 0
-        converter.ignore_images = False
-        converter.ignore_links = False
-        html2text_text = converter.handle(source_html).strip()
+        def extract_html2text() -> str:
+            converter = html2text.HTML2Text()
+            converter.body_width = 0
+            converter.ignore_images = False
+            converter.ignore_links = False
+            return converter.handle(source_html).strip()
 
-        selectolax_parser = LexborHTMLParser(source_html)
-        for node in selectolax_parser.css("script, style, noscript, template"):
-            node.decompose()
-        selectolax_root = selectolax_parser.body or selectolax_parser.root
-        selectolax_text = selectolax_root.text(strip=True) if selectolax_root else ""
+        html2text_text = measure("html2text", extract_html2text)
 
-        trafilatura_text = trafilatura.extract(
-            source_html,
-            include_comments=False,
-            include_tables=True,
-            favor_precision=False,
-            output_format="txt",
-        ) or ""
+        def extract_selectolax() -> str:
+            parser = LexborHTMLParser(source_html)
+            for node in parser.css("script, style, noscript, template"):
+                node.decompose()
+            root = parser.body or parser.root
+            return root.text(strip=True) if root else ""
+
+        selectolax_text = measure("selectolax", extract_selectolax)
+
+        trafilatura_text = measure(
+            "trafilatura",
+            lambda: trafilatura.extract(
+                source_html,
+                include_comments=False,
+                include_tables=True,
+                favor_precision=False,
+                output_format="txt",
+            ) or "",
+        )
 
         return {
             "title": title,
@@ -244,8 +262,9 @@ def extract_content(source_html: str) -> dict[str, str]:
                 "inscriptis": inscriptis_text.strip(),
                 "html2text": html2text_text,
                 "trafilatura": trafilatura_text.strip(),
-            "selectolax": selectolax_text.strip(),
+                "selectolax": selectolax_text.strip(),
             },
+            "durations_ms": durations_ms,
         }
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Content extraction failed: {exc.__class__.__name__}.")
