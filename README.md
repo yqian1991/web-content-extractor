@@ -5,6 +5,7 @@ A standalone FastAPI service that fetches web pages (when given a URL) and extra
 - **Inscriptis** — converts HTML to text while preserving useful document structure.
 - **html2text** — converts HTML to Markdown-like plain text.
 - **Trafilatura** — extracts the main article/content text and removes much of the page chrome.
+- **Selectolax (Lexbor)** — parses HTML with a fast HTML5 parser and extracts DOM text after removing script, style, noscript, and template elements.
 
 ## API
 
@@ -49,7 +50,8 @@ The response includes the source, final URL (when fetched), page title, and all 
   "results": {
     "inscriptis": "...",
     "html2text": "...",
-    "trafilatura": "..."
+    "trafilatura": "...",
+    "selectolax": "..."
   }
 }
 ```
