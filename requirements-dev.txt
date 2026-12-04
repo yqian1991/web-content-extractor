@@ -1,0 +1,1 @@
+-r requirements.txt\nhttpx>=0.27,<1\npytest>=8,<9\n
