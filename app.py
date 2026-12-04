@@ -75,7 +75,30 @@ async def limit_request_size(request: Request, call_next: Any):
                 return _json_error(413, "Request body is too large.")
         except ValueError:
             return _json_error(400, "Invalid Content-Length header.")
-    return await call_next(request)
+
+    # Enforce the limit while streaming too; Content-Length is optional and
+    # cannot be trusted as the only request-size guard.
+    body = bytearray()
+    try:
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > MAX_REQUEST_BYTES:
+                return _json_error(413, "Request body is too large.")
+    except Exception:
+        return _json_error(400, "Unable to read request body.")
+
+    body_bytes = bytes(body)
+    body_sent = False
+
+    async def receive():
+        nonlocal body_sent
+        if not body_sent:
+            body_sent = True
+            return {"type": "http.request", "body": body_bytes, "more_body": False}
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    replayed_request = Request(request.scope, receive)
+    return await call_next(replayed_request)
 
 
 def _json_error(code: int, message: str):
@@ -194,6 +217,8 @@ def fetch_html(start_url: str) -> tuple[str, str]:
                 encoding = response.encoding or "utf-8"
                 body = b"".join(chunks).decode(encoding, errors="replace")
                 final_url = response.url
+            except requests.RequestException:
+                raise HTTPException(status_code=502, detail="The remote response could not be read.")
             finally:
                 response.close()
 
