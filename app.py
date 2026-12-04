@@ -14,6 +14,7 @@ import trafilatura
 from bs4 import BeautifulSoup
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from inscriptis import get_text
+from selectolax.lexbor import LexborHTMLParser
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
@@ -29,7 +30,7 @@ USER_AGENT = "WebContentExtractor/1.0 (+https://github.com/yqian1991/web-content
 
 app = FastAPI(
     title="Web Content Extractor",
-    description="Extract page text using Inscriptis, html2text, and Trafilatura.",
+    description="Extract page text using Inscriptis, html2text, Trafilatura, and Selectolax.",
     version=APP_VERSION,
 )
 
@@ -223,6 +224,12 @@ def extract_content(source_html: str) -> dict[str, str]:
         converter.ignore_links = False
         html2text_text = converter.handle(source_html).strip()
 
+        selectolax_parser = LexborHTMLParser(source_html)
+        for node in selectolax_parser.css("script, style, noscript, template"):
+            node.decompose()
+        selectolax_root = selectolax_parser.body or selectolax_parser.root
+        selectolax_text = selectolax_root.text(strip=True) if selectolax_root else ""
+
         trafilatura_text = trafilatura.extract(
             source_html,
             include_comments=False,
@@ -237,6 +244,7 @@ def extract_content(source_html: str) -> dict[str, str]:
                 "inscriptis": inscriptis_text.strip(),
                 "html2text": html2text_text,
                 "trafilatura": trafilatura_text.strip(),
+            "selectolax": selectolax_text.strip(),
             },
         }
     except Exception as exc:
