@@ -308,4 +308,5 @@ def html_to_text(payload: ExtractRequest):
         "url": final_url,
         "title": extracted["title"],
         "results": extracted["results"],
+        "durations_ms": extracted["durations_ms"],
     }
