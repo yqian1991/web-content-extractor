@@ -5,9 +5,13 @@ import html as html_lib
 import ipaddress
 import os
 import socket
+import threading
 import time
+from collections import OrderedDict, deque
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urljoin, urlsplit
+from urllib.robotparser import RobotFileParser
 
 import html2text
 import requests
@@ -26,7 +30,26 @@ MAX_FETCH_BYTES = int(os.getenv("MAX_FETCH_BYTES", str(5 * 1024 * 1024)))
 MAX_REQUEST_BYTES = int(os.getenv("MAX_REQUEST_BYTES", str(3 * 1024 * 1024)))
 MAX_REDIRECTS = int(os.getenv("MAX_REDIRECTS", "5"))
 MAX_URL_LENGTH = 4096
-USER_AGENT = "WebContentExtractor/1.0 (+https://github.com/yqian1991/web-content-extractor)"
+ROBOTS_PRODUCT_TOKEN = "WebContentExtractor"
+CONTACT_EMAIL = os.getenv("CRAWLER_CONTACT_EMAIL", "").strip()
+USER_AGENT = (
+    f"WebContentExtractor/1.1 (+https://github.com/yqian1991/web-content-extractor"
+    f"{'; mailto:' + CONTACT_EMAIL if CONTACT_EMAIL else ''})"
+)
+MIN_DOMAIN_INTERVAL_SECONDS = max(0.0, float(os.getenv("MIN_DOMAIN_INTERVAL_SECONDS", "3")))
+ROBOTS_CACHE_SECONDS = max(60, int(os.getenv("ROBOTS_CACHE_SECONDS", "43200")))
+HTML_CACHE_SECONDS = max(0, int(os.getenv("HTML_CACHE_SECONDS", "600")))
+HTML_CACHE_MAX_ENTRIES = max(1, int(os.getenv("HTML_CACHE_MAX_ENTRIES", "256")))
+API_RATE_LIMIT_PER_MINUTE = max(1, int(os.getenv("API_RATE_LIMIT_PER_MINUTE", "30")))
+MAX_FETCH_RETRIES = max(0, min(2, int(os.getenv("MAX_FETCH_RETRIES", "2"))))
+MAX_RETRY_AFTER_SECONDS = max(1, int(os.getenv("MAX_RETRY_AFTER_SECONDS", "30")))
+
+_state_lock = threading.Lock()
+_domain_locks: dict[str, threading.Lock] = {}
+_domain_next_request: dict[str, float] = {}
+_robots_cache: dict[str, tuple[float, RobotFileParser]] = {}
+_html_cache: OrderedDict[str, tuple[float, str, str, str | None, str | None]] = OrderedDict()
+_api_request_times: deque[float] = deque()
 
 
 app = FastAPI(
@@ -89,6 +112,109 @@ def _json_error(code: int, message: str):
     return JSONResponse(status_code=code, content={"detail": message})
 
 
+def _get_domain_lock(hostname: str) -> threading.Lock:
+    with _state_lock:
+        return _domain_locks.setdefault(hostname.lower(), threading.Lock())
+
+
+def _wait_for_domain_slot(hostname: str) -> None:
+    with _state_lock:
+        now = time.monotonic()
+        next_allowed = _domain_next_request.get(hostname, 0.0)
+        delay = max(0.0, next_allowed - now)
+        _domain_next_request[hostname] = max(now, next_allowed) + MIN_DOMAIN_INTERVAL_SECONDS
+    if delay:
+        time.sleep(delay)
+
+
+def _robots_policy(session: requests.Session, url: str) -> RobotFileParser:
+    parsed = urlsplit(url)
+    cache_key = f"{parsed.scheme}://{parsed.netloc}"
+    with _state_lock:
+        cached = _robots_cache.get(cache_key)
+        if cached and time.monotonic() - cached[0] < ROBOTS_CACHE_SECONDS:
+            return cached[1]
+
+    parser = RobotFileParser()
+    parser.set_url(f"{cache_key}/robots.txt")
+    _wait_for_domain_slot(parsed.hostname or "")
+    try:
+        response = session.get(
+            _validate_public_http_url(f"{cache_key}/robots.txt"),
+            headers={"User-Agent": USER_AGENT, "Accept": "text/plain,*/*;q=0.1"},
+            timeout=(5, min(FETCH_TIMEOUT, 10)),
+            allow_redirects=False,
+        )
+        try:
+            if response.status_code == 200:
+                content = response.content[:512 * 1024].decode(response.encoding or "utf-8", errors="replace")
+                parser.parse(content.splitlines())
+            elif response.status_code in (401, 403) or response.status_code >= 500 or 300 <= response.status_code < 400:
+                parser.disallow_all()
+            else:
+                parser.parse([])
+        finally:
+            response.close()
+    except (requests.RequestException, HTTPException, UnicodeError):
+        parser.disallow_all()
+
+    with _state_lock:
+        _robots_cache[cache_key] = (time.monotonic(), parser)
+    return parser
+
+
+def _cached_html(url: str):
+    if not HTML_CACHE_SECONDS:
+        return None
+    with _state_lock:
+        item = _html_cache.get(url)
+        if not item:
+            return None
+        fetched_at, body, final_url, etag, last_modified = item
+        _html_cache.move_to_end(url)
+        return (time.monotonic() - fetched_at < HTML_CACHE_SECONDS, body, final_url, etag, last_modified)
+
+
+def _store_html(url: str, body: str, final_url: str, etag: str | None, last_modified: str | None) -> None:
+    if not HTML_CACHE_SECONDS:
+        return
+    with _state_lock:
+        _html_cache[url] = (time.monotonic(), body, final_url, etag, last_modified)
+        _html_cache.move_to_end(url)
+        while len(_html_cache) > HTML_CACHE_MAX_ENTRIES:
+            _html_cache.popitem(last=False)
+
+
+def _retry_delay(response: requests.Response, retry_number: int) -> float:
+    value = response.headers.get("Retry-After", "").strip()
+    if value:
+        try:
+            seconds = float(value)
+        except ValueError:
+            try:
+                seconds = parsedate_to_datetime(value).timestamp() - time.time()
+            except (TypeError, ValueError, OverflowError):
+                seconds = 0
+        if seconds > 0:
+            return min(seconds, MAX_RETRY_AFTER_SECONDS)
+    return min(2 ** (retry_number + 1), MAX_RETRY_AFTER_SECONDS)
+
+
+def rate_limit_api() -> None:
+    now = time.monotonic()
+    with _state_lock:
+        while _api_request_times and now - _api_request_times[0] >= 60:
+            _api_request_times.popleft()
+        if len(_api_request_times) >= API_RATE_LIMIT_PER_MINUTE:
+            retry_after = max(1, int(60 - (now - _api_request_times[0])))
+            raise HTTPException(
+                status_code=429,
+                detail="API rate limit exceeded. Please wait before sending another request.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        _api_request_times.append(now)
+
+
 def _validate_public_http_url(raw_url: str) -> str:
     if len(raw_url) > MAX_URL_LENGTH:
         raise HTTPException(status_code=400, detail="URL is too long.")
@@ -135,81 +261,120 @@ def _validate_public_http_url(raw_url: str) -> str:
 
 def fetch_html(start_url: str) -> tuple[str, str]:
     current_url = _validate_public_http_url(start_url)
+    cache_key = current_url
+    cached = _cached_html(cache_key)
+    if cached and cached[0]:
+        return cached[1], cached[2]
+
     session = requests.Session()
     session.trust_env = False
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5",
     }
+    if cached:
+        if cached[3]:
+            headers["If-None-Match"] = cached[3]
+        if cached[4]:
+            headers["If-Modified-Since"] = cached[4]
 
     try:
         for redirect_count in range(MAX_REDIRECTS + 1):
-            # Validate each redirect target before making the next request.
             current_url = _validate_public_http_url(current_url)
-            try:
-                response = session.get(
-                    current_url,
-                    headers=headers,
-                    timeout=(5, FETCH_TIMEOUT),
-                    allow_redirects=False,
-                    stream=True,
-                )
-            except requests.RequestException as exc:
-                raise HTTPException(status_code=502, detail=f"Unable to fetch URL: {exc.__class__.__name__}.")
+            hostname = urlsplit(current_url).hostname or ""
+            with _get_domain_lock(hostname):
+                policy = _robots_policy(session, current_url)
+                if not policy.can_fetch(ROBOTS_PRODUCT_TOKEN, current_url):
+                    raise HTTPException(status_code=403, detail="The website's robots.txt does not permit automated fetching.")
 
-            if response.is_redirect or response.is_permanent_redirect:
-                location = response.headers.get("Location")
-                response.close()
-                if not location:
-                    raise HTTPException(status_code=502, detail="The remote server returned an invalid redirect.")
-                if redirect_count >= MAX_REDIRECTS:
-                    raise HTTPException(status_code=502, detail="The page exceeded the redirect limit.")
-                current_url = urljoin(current_url, location)
-                continue
+                response = None
+                for retry_number in range(MAX_FETCH_RETRIES + 1):
+                    _wait_for_domain_slot(hostname)
+                    try:
+                        response = session.get(
+                            current_url,
+                            headers=headers,
+                            timeout=(5, FETCH_TIMEOUT),
+                            allow_redirects=False,
+                            stream=True,
+                        )
+                    except requests.RequestException as exc:
+                        raise HTTPException(status_code=502, detail=f"Unable to fetch URL: {exc.__class__.__name__}.")
+                    if response.status_code not in (429, 503) or retry_number >= MAX_FETCH_RETRIES:
+                        break
+                    delay = _retry_delay(response, retry_number)
+                    response.close()
+                    time.sleep(delay)
+                    response = None
 
-            if response.status_code >= 400:
-                code = response.status_code
-                response.close()
-                raise HTTPException(status_code=502, detail=f"The remote server returned HTTP {code}.")
+                if response is None:
+                    raise HTTPException(status_code=502, detail="The remote server could not be reached.")
 
-            content_type = response.headers.get("Content-Type", "").lower()
-            if content_type and not any(kind in content_type for kind in ("text/html", "application/xhtml+xml", "text/plain")):
-                response.close()
-                raise HTTPException(status_code=415, detail="The URL did not return an HTML or text response.")
+                if response.status_code == 304 and cached:
+                    response.close()
+                    _store_html(cache_key, cached[1], cached[2], cached[3], cached[4])
+                    return cached[1], cached[2]
 
-            declared_length = response.headers.get("Content-Length")
-            if declared_length:
+                if response.is_redirect or response.is_permanent_redirect:
+                    location = response.headers.get("Location")
+                    response.close()
+                    if not location:
+                        raise HTTPException(status_code=502, detail="The remote server returned an invalid redirect.")
+                    if redirect_count >= MAX_REDIRECTS:
+                        raise HTTPException(status_code=502, detail="The page exceeded the redirect limit.")
+                    current_url = urljoin(current_url, location)
+                    continue
+
+                if response.status_code >= 400:
+                    code = response.status_code
+                    retry_after = response.headers.get("Retry-After")
+                    response.close()
+                    detail = f"The remote server returned HTTP {code}."
+                    if code == 403:
+                        detail += " The site may restrict automated access."
+                    if code in (429, 503) and retry_after:
+                        detail += f" Retry-After: {retry_after}."
+                    raise HTTPException(status_code=502, detail=detail)
+
+                content_type = response.headers.get("Content-Type", "").lower()
+                if content_type and not any(kind in content_type for kind in ("text/html", "application/xhtml+xml", "text/plain")):
+                    response.close()
+                    raise HTTPException(status_code=415, detail="The URL did not return an HTML or text response.")
+
+                declared_length = response.headers.get("Content-Length")
+                if declared_length:
+                    try:
+                        if int(declared_length) > MAX_FETCH_BYTES:
+                            response.close()
+                            raise HTTPException(status_code=413, detail="The fetched page is too large.")
+                    except ValueError:
+                        pass
+
+                chunks: list[bytes] = []
+                total = 0
                 try:
-                    if int(declared_length) > MAX_FETCH_BYTES:
-                        response.close()
-                        raise HTTPException(status_code=413, detail="The fetched page is too large.")
-                except ValueError:
-                    pass
+                    for chunk in response.iter_content(chunk_size=64 * 1024):
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > MAX_FETCH_BYTES:
+                            raise HTTPException(status_code=413, detail="The fetched page is too large.")
+                        chunks.append(chunk)
+                    body = b"".join(chunks).decode(response.encoding or "utf-8", errors="replace")
+                    final_url = response.url
+                    etag = response.headers.get("ETag")
+                    last_modified = response.headers.get("Last-Modified")
+                except requests.RequestException:
+                    raise HTTPException(status_code=502, detail="The remote response could not be read.")
+                finally:
+                    response.close()
 
-            chunks: list[bytes] = []
-            total = 0
-            try:
-                for chunk in response.iter_content(chunk_size=64 * 1024):
-                    if not chunk:
-                        continue
-                    total += len(chunk)
-                    if total > MAX_FETCH_BYTES:
-                        raise HTTPException(status_code=413, detail="The fetched page is too large.")
-                    chunks.append(chunk)
-                encoding = response.encoding or "utf-8"
-                body = b"".join(chunks).decode(encoding, errors="replace")
-                final_url = response.url
-            except requests.RequestException:
-                raise HTTPException(status_code=502, detail="The remote response could not be read.")
-            finally:
-                response.close()
-
-            return body, final_url
+                _store_html(cache_key, body, final_url, etag, last_modified)
+                return body, final_url
 
         raise HTTPException(status_code=502, detail="Unable to fetch the page.")
     finally:
         session.close()
-
 
 def extract_content(source_html: str) -> dict[str, Any]:
     durations_ms: dict[str, float] = {}
@@ -290,7 +455,7 @@ def health():
     }
 
 
-@app.post("/v1/html2text", dependencies=[Depends(require_api_token)])
+@app.post("/v1/html2text", dependencies=[Depends(require_api_token), Depends(rate_limit_api)])
 def html_to_text(payload: ExtractRequest):
     if payload.html is not None:
         source_html = payload.html
