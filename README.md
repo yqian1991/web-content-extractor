@@ -86,6 +86,17 @@ URL fetching accepts only HTTP and HTTPS. It rejects credentials in URLs, non-st
 
 This is defense in depth, not a substitute for network-level egress controls. If deploying in a sensitive environment, also restrict outbound network access at the platform/network layer.
 
+## Tests
+
+Install the development dependencies and run the API tests:
+
+```bash
+pip install -r requirements-dev.txt
+pytest -q
+```
+
+The tests cover the public health check, HTML extraction, bearer-token authentication, request validation, and private-network URL rejection.
+
 ## Local development
 
 ```bash
